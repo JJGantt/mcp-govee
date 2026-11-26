@@ -12,11 +12,16 @@ The device inventory lives in Supabase `govee_devices`, synced from the Govee ac
 
 ## Setup
 
-1. Copy `.env.example` → `.env-govee` and add `GOVEE_API_KEY` (needed for the cloud fallback and for
+1. `pip install -r requirements.txt` into the interpreter that will run the server (on the Mac,
+   `/opt/homebrew/bin/python3.11`).
+2. Copy `.env.example` → `.env-govee` and add `GOVEE_API_KEY` (needed for the cloud fallback and for
    `sync_devices.py`).
-2. Seed the inventory: `python sync_devices.py` (or `--loop` on an always-on machine to refresh every
+3. Seed the inventory: `python sync_devices.py` (or `--loop` on an always-on machine to refresh every
    ~30 min — the `jared-voice` Fly app does this).
-3. Register the MCP server in Claude Code settings.
+4. Register the MCP server in Claude Code settings.
+
+Every failure, a failed tool call included, is reported to the ops responder as `<machine>/govee-mcp`
+(CLAUDE.md § Every failure is reported).
 
 See [CLAUDE.md](CLAUDE.md) before changing any of it.
 

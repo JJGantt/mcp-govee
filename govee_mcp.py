@@ -14,6 +14,7 @@ device commands/status -> <device_ip>:4003.
 
 import asyncio
 import json
+import logging
 import os
 import socket
 import sys
@@ -21,9 +22,29 @@ import time
 import uuid
 from pathlib import Path
 
+
+def _ops_machine() -> str:
+    if os.environ.get("OPS_MACHINE"):
+        return os.environ["OPS_MACHINE"]
+    if os.environ.get("FLY_APP_NAME"):
+        return "fly"
+    return "mac" if sys.platform == "darwin" else "pi"
+
+
+# Failures go to the ops responder (health/responder): installed before anything else can fail. It
+# writes only to stderr, since stdout is this server's MCP transport. An interpreter without the package
+# (a host whose install has not been updated) still serves the lights, and says so on stderr.
+try:
+    import ops_report
+    ops_report.install(machine=_ops_machine(), service="govee-mcp")
+except ImportError:
+    sys.stderr.write("[ops] ops_report is not installed in this interpreter: govee-mcp is not reporting\n")
+
 import httpx
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
+
+log = logging.getLogger("govee-mcp")
 
 load_dotenv(Path(__file__).parent / ".env-govee")
 
@@ -62,10 +83,11 @@ def _load_lights() -> dict:
             r = httpx.get(f"{SUPABASE_URL}/rest/v1/govee_devices",
                           params={"select": "key,device_id,sku,display_name", "hidden": "eq.false"},
                           headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"}, timeout=10)
+            r.raise_for_status()
             for row in r.json():
                 lights[row["key"]] = {"sku": row["sku"], "device": row["device_id"], "name": row["display_name"]}
         except Exception as e:  # noqa: BLE001 — fall through to env config
-            print(f"govee_devices read failed, using GOVEE_LIGHT_* env: {e}", file=sys.stderr)
+            log.error("govee_devices read failed, using GOVEE_LIGHT_* env: %s: %s", type(e).__name__, e)
     if not lights:
         for key, val in os.environ.items():
             if key.startswith("GOVEE_LIGHT_"):
@@ -74,7 +96,9 @@ def _load_lights() -> dict:
                     lights[key[len("GOVEE_LIGHT_"):].lower()] = {
                         "sku": sku.strip(), "device": device.strip(), "name": display.strip()}
                 except ValueError:
-                    pass
+                    log.error("%s is not <sku>,<device_id>,<display_name>", key)
+    if not lights:
+        log.error("no lights configured: govee_devices gave none and no GOVEE_LIGHT_* is set")
     return lights
 
 
@@ -265,11 +289,9 @@ async def _cloud_post(path: str, payload: dict) -> dict:
         except (httpx.TimeoutException, httpx.TransportError) as e:
             last = e
             if attempt < CLOUD_ATTEMPTS:
-                print(f"govee cloud {path} attempt {attempt} failed ({type(e).__name__}: {e}); retrying",
-                      file=sys.stderr)
-    msg = f"Govee cloud {path} failed after {CLOUD_ATTEMPTS} attempts: {type(last).__name__} {last}".rstrip()
-    print(f"ERROR {msg}", file=sys.stderr)
-    raise GoveeError(msg)
+                log.warning("govee cloud %s attempt %d failed (%s: %s); retrying", path, attempt,
+                            type(e).__name__, e)
+    raise GoveeError(f"Govee cloud {path} failed after {CLOUD_ATTEMPTS} attempts: {type(last).__name__} {last}".rstrip())
 
 
 async def _cloud_control(sku: str, device: str, cap_type: str, instance: str, value) -> dict:
@@ -310,12 +332,29 @@ async def _send(info: dict, lan_msg: dict, cloud_cap: tuple, success_label: str)
     if result.get("code") == 200:
         return (f"{success_label} (via cloud: accepted by Govee, not confirmed by the lamp — "
                 f"the cloud's state only echoes this command back).")
-    msg = f"Govee cloud rejected the command: {result}"
-    print(f"ERROR {msg}", file=sys.stderr)
-    raise GoveeError(msg)
+    raise GoveeError(f"Govee cloud rejected the command: {result}")
 
 
-mcp = FastMCP("govee-lights")
+class ReportingFastMCP(FastMCP):
+    """FastMCP whose every failed tool call is logged at ERROR, so it reaches the ops responder.
+
+    The SDK turns an exception from a tool, an unknown tool name or arguments that fail validation into
+    an isError result without logging anything. Every one of those paths passes through call_tool."""
+
+    async def call_tool(self, name, arguments):
+        try:
+            return await super().call_tool(name, arguments)
+        except Exception as e:
+            log.error("tool %s failed (arguments %s): %s", name, json.dumps(arguments, default=str), e,
+                      exc_info=True)
+            raise
+
+
+def _unknown(light: str) -> ValueError:
+    return ValueError(f"Unknown light '{light}'. Available: {list(LIGHTS.keys())}")
+
+
+mcp = ReportingFastMCP("govee-lights")
 
 
 @mcp.tool()
@@ -358,6 +397,8 @@ async def list_lights() -> str:
                 f"brightness={brightness}% [cloud: last commanded, not measured]"
             )
         except Exception as e:
+            log.error("state of %s unavailable from the Govee cloud: %s: %s", name, type(e).__name__, e,
+                      exc_info=True)
             lines.append(f"{name} ({info['name']}): state unavailable ({e})")
     return "\n".join(lines)
 
@@ -372,7 +413,7 @@ async def set_power(light: str, state: str) -> str:
     """
     info = _light(light)
     if info is None:
-        return f"Unknown light '{light}'. Available: {list(LIGHTS.keys())}"
+        raise _unknown(light)
     value = 1 if state.lower() in ("on", "1", "true") else 0
     return await _send(
         info,
@@ -392,7 +433,7 @@ async def set_brightness(light: str, brightness: int) -> str:
     """
     info = _light(light)
     if info is None:
-        return f"Unknown light '{light}'. Available: {list(LIGHTS.keys())}"
+        raise _unknown(light)
     brightness = max(1, min(100, brightness))
     return await _send(
         info,
@@ -414,11 +455,8 @@ async def set_color(light: str, color: str) -> str:
     """
     info = _light(light)
     if info is None:
-        return f"Unknown light '{light}'. Available: {list(LIGHTS.keys())}"
-    try:
-        color_int = parse_color(color)
-    except ValueError as e:
-        return str(e)
+        raise _unknown(light)
+    color_int = parse_color(color)
     r, g, b = int_to_rgb(color_int)
     return await _send(
         info,
@@ -438,7 +476,7 @@ async def set_color_temp(light: str, kelvin: int) -> str:
     """
     info = _light(light)
     if info is None:
-        return f"Unknown light '{light}'. Available: {list(LIGHTS.keys())}"
+        raise _unknown(light)
     kelvin = max(2000, min(9000, kelvin))
     return await _send(
         info,

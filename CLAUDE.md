@@ -56,3 +56,23 @@ here does not reach Fly until the app is redeployed with that script.
 
 `GOVEE_API_KEY` lives in the gitignored `.env-govee` (template: `.env.example`). Without it the LAN
 path still works and the cloud fallback does not — so an expired key looks like "some lights work".
+
+## Every failure is reported to the ops responder
+
+`govee_mcp.py` installs the `ops-report` package (`JJGantt/ops-report`, the tag in `requirements.txt`)
+as `<machine>/govee-mcp` before anything else, so logging at ERROR and anything uncaught reach the
+ops responder (health/responder). The machine is `OPS_MACHINE`, else `fly` when `FLY_APP_NAME` is set,
+else `mac` or `pi` by platform. Nothing may print to stdout: it is the MCP transport.
+
+- Every failed tool call is logged at ERROR by `ReportingFastMCP.call_tool`, a caller's mistake
+  included (unknown light, bad colour, arguments that fail validation, an unknown tool). The SDK
+  turns all of those into an isError result without logging anything, so without the override they
+  vanish. A refusal therefore raises rather than returning text, which also makes it isError.
+- A lamp whose cloud state cannot be read is still listed as "state unavailable", and logged at ERROR.
+- A failed `govee_devices` read (falling back to `GOVEE_LIGHT_*`) and an empty inventory are errors.
+- A cloud retry is a WARNING, which the reporter sends as an occurrence.
+
+The package is installed into the interpreter that runs the server: `/opt/homebrew/bin/python3.11` on
+the Mac (`~/.claude.json` and the voice worker's `GOVEE_PY`), the image's `python3` on Fly (the voice
+worker's own requirements carry it). An interpreter without it still serves the lights and says
+`not reporting` once on stderr.
