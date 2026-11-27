@@ -335,23 +335,32 @@ async def _send(info: dict, lan_msg: dict, cloud_cap: tuple, success_label: str)
     raise GoveeError(f"Govee cloud rejected the command: {result}")
 
 
+class UnknownLight(ValueError):
+    """The caller named a light that is not in the inventory. The refusal lists the real names and the
+    caller retries with one, so it is the caller's mistake, not a failure of this server."""
+
+
 class ReportingFastMCP(FastMCP):
     """FastMCP whose every failed tool call is logged at ERROR, so it reaches the ops responder.
 
     The SDK turns an exception from a tool, an unknown tool name or arguments that fail validation into
-    an isError result without logging anything. Every one of those paths passes through call_tool."""
+    an isError result without logging anything. Every one of those paths passes through call_tool.
+    An UnknownLight refusal is logged at WARNING instead: a counted occurrence, not an incident."""
 
     async def call_tool(self, name, arguments):
         try:
             return await super().call_tool(name, arguments)
         except Exception as e:
-            log.error("tool %s failed (arguments %s): %s", name, json.dumps(arguments, default=str), e,
-                      exc_info=True)
+            args = json.dumps(arguments, default=str)
+            if isinstance(e, UnknownLight) or isinstance(e.__cause__, UnknownLight):
+                log.warning("tool %s refused an unknown light (arguments %s): %s", name, args, e)
+            else:
+                log.error("tool %s failed (arguments %s): %s", name, args, e, exc_info=True)
             raise
 
 
-def _unknown(light: str) -> ValueError:
-    return ValueError(f"Unknown light '{light}'. Available: {list(LIGHTS.keys())}")
+def _unknown(light: str) -> UnknownLight:
+    return UnknownLight(f"Unknown light '{light}'. Available: {list(LIGHTS.keys())}")
 
 
 mcp = ReportingFastMCP("govee-lights")

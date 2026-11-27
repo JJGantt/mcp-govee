@@ -65,9 +65,13 @@ ops responder (health/responder). The machine is `OPS_MACHINE`, else `fly` when 
 else `mac` or `pi` by platform. Nothing may print to stdout: it is the MCP transport.
 
 - Every failed tool call is logged at ERROR by `ReportingFastMCP.call_tool`, a caller's mistake
-  included (unknown light, bad colour, arguments that fail validation, an unknown tool). The SDK
-  turns all of those into an isError result without logging anything, so without the override they
-  vanish. A refusal therefore raises rather than returning text, which also makes it isError.
+  included (bad colour, arguments that fail validation, an unknown tool). The SDK turns all of those
+  into an isError result without logging anything, so without the override they vanish. A refusal
+  therefore raises rather than returning text, which also makes it isError.
+- An unknown light name raises `UnknownLight`, which `call_tool` logs at WARNING, a counted occurrence
+  rather than an incident: the refusal lists the real names and the caller retries with one (a model
+  sending `Ceiling1` for `ceiling1` does exactly that). FastMCP wraps the tool's exception in a
+  `ToolError`, so the check looks at `__cause__` too.
 - A lamp whose cloud state cannot be read is still listed as "state unavailable", and logged at ERROR.
 - A failed `govee_devices` read (falling back to `GOVEE_LIGHT_*`) and an empty inventory are errors.
 - A cloud retry is a WARNING, which the reporter sends as an occurrence.
