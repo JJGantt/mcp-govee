@@ -16,6 +16,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import socket
 import sys
 import time
@@ -42,7 +43,7 @@ except ImportError:
 
 import httpx
 from dotenv import load_dotenv
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 
 log = logging.getLogger("govee-mcp")
 
@@ -81,11 +82,13 @@ def _load_lights() -> dict:
     if SUPABASE_KEY:
         try:
             r = httpx.get(f"{SUPABASE_URL}/rest/v1/govee_devices",
-                          params={"select": "key,device_id,sku,display_name", "hidden": "eq.false"},
+                          params={"select": "key,device_id,sku,display_name,room,removed_at",
+                                  "hidden": "eq.false", "order": "key"},
                           headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"}, timeout=10)
             r.raise_for_status()
             for row in r.json():
-                lights[row["key"]] = {"sku": row["sku"], "device": row["device_id"], "name": row["display_name"]}
+                lights[row["key"]] = {"sku": row["sku"], "device": row["device_id"], "name": row["display_name"],
+                                      "room": row.get("room"), "removed": bool(row.get("removed_at"))}
         except Exception as e:  # noqa: BLE001 — fall through to env config
             log.error("govee_devices read failed, using GOVEE_LIGHT_* env: %s: %s", type(e).__name__, e)
     if not lights:
@@ -94,7 +97,8 @@ def _load_lights() -> dict:
                 try:
                     sku, device, display = val.split(",", 2)
                     lights[key[len("GOVEE_LIGHT_"):].lower()] = {
-                        "sku": sku.strip(), "device": device.strip(), "name": display.strip()}
+                        "sku": sku.strip(), "device": device.strip(), "name": display.strip(),
+                        "room": None, "removed": False}
                 except ValueError:
                     log.error("%s is not <sku>,<device_id>,<display_name>", key)
     if not lights:
@@ -105,13 +109,60 @@ def _load_lights() -> dict:
 LIGHTS = _load_lights()
 
 
-def _light(name: str) -> dict | None:
-    """The light called `name`, re-reading the inventory once when it is not known, so a lamp synced
-    or unhidden after this server started is found without a restart."""
-    if name not in LIGHTS:
+def _norm(s: str) -> str:
+    """A name with case, spaces, underscores and punctuation taken out: 'Ceiling 1', 'CEILING_1' and
+    'ceiling1' are one name. Exact after that; nothing here guesses at the closest light."""
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+
+
+def _roster_sig() -> tuple:
+    return tuple((k, v["name"], v["room"], v["removed"]) for k, v in sorted(LIGHTS.items()))
+
+
+def _reload() -> bool:
+    """Re-read the inventory. True when the roster the tool descriptions carry has changed."""
+    before = _roster_sig()
+    fresh = _load_lights()
+    if fresh:
         LIGHTS.clear()
-        LIGHTS.update(_load_lights())
-    return LIGHTS.get(name)
+        LIGHTS.update(fresh)
+    return _roster_sig() != before
+
+
+def _find(name: str) -> str | None:
+    n = _norm(name)
+    for key, info in LIGHTS.items():
+        if n in (_norm(key), _norm(info["name"])):
+            return key
+    return None
+
+
+def _light(name: str) -> dict | None:
+    """The light called `name` (its key or its Govee name, in any case or spacing), re-reading the
+    inventory once when it is not known, so a lamp synced after this server started is found without
+    a restart."""
+    key = _find(name)
+    if key is None:
+        _reload()
+        key = _find(name)
+    return LIGHTS.get(key) if key else None
+
+
+def _rooms() -> dict:
+    """Room name -> the keys of the lights in it."""
+    rooms: dict = {}
+    for key, info in LIGHTS.items():
+        if info["room"]:
+            rooms.setdefault(info["room"], []).append(key)
+    return rooms
+
+
+def _room(name: str) -> list | None:
+    n = _norm(name)
+    for room, keys in _rooms().items():
+        if _norm(room) == n:
+            return keys
+    return None
 
 NAMED_COLORS = {
     "red": (255, 0, 0),
@@ -358,6 +409,51 @@ class ReportingFastMCP(FastMCP):
                 log.error("tool %s failed (arguments %s): %s", name, args, e, exc_info=True)
             raise
 
+    async def list_tools(self):
+        """The tools, with the light roster written into every `light` and `room` parameter, so the
+        caller acts on a light without listing them first. Built on each tools/list from the inventory
+        in memory; list_lights re-reads it and tells the client when it changed."""
+        tools = await super().list_tools()
+        desc, keys, rooms = _roster_text(), sorted(LIGHTS), sorted(_rooms())
+        for t in tools:
+            props = (t.inputSchema or {}).get("properties", {})
+            if "light" in props:
+                props["light"] = {**props["light"], "description": desc, **({"enum": keys} if keys else {})}
+            if "room" in props:
+                props["room"] = {**props["room"], **({"enum": rooms} if rooms else {})}
+        return tools
+
+    async def run_stdio_async(self) -> None:
+        # Same as FastMCP's, but advertising tools.listChanged, so the client re-reads the roster when
+        # list_lights reports that it changed.
+        from mcp.server.lowlevel.server import NotificationOptions
+        from mcp.server.stdio import stdio_server
+        async with stdio_server() as (read_stream, write_stream):
+            await self._mcp_server.run(
+                read_stream, write_stream,
+                self._mcp_server.create_initialization_options(NotificationOptions(tools_changed=True)))
+
+
+def _roster_text() -> str:
+    if not LIGHTS:
+        return "Light name. Call list_lights for the names."
+    parts = []
+    for key, info in sorted(LIGHTS.items()):
+        extra = [f"in {info['room']}"] if info["room"] else []
+        if info["removed"]:
+            extra.append("no longer on the Govee account")
+        parts.append(f"{key} = \"{info['name']}\"" + (f" ({', '.join(extra)})" if extra else ""))
+    rooms = _rooms()
+    text = "Which light, by key: " + ", ".join(parts) + "."
+    if rooms:
+        text += " Rooms (set_light `room` sets every light in it at once): " + "; ".join(
+            f"{r} = {', '.join(ks)}" for r, ks in sorted(rooms.items())) + "."
+    return text
+
+
+def _label(info: dict) -> str:
+    return info["name"] + (f", {info['room']}" if info["room"] else "")
+
 
 def _unknown(light: str) -> UnknownLight:
     return UnknownLight(f"Unknown light '{light}'. Available: {list(LIGHTS.keys())}")
@@ -367,8 +463,10 @@ mcp = ReportingFastMCP("govee-lights")
 
 
 @mcp.tool()
-async def list_lights() -> str:
-    """List all configured lights and their current state (online, power, brightness).
+async def list_lights(ctx: Context) -> str:
+    """The current STATE of every light (online, power, brightness). Not needed to act on a light:
+    every light's name and room is already in the other tools' `light` parameter. Listing also
+    refreshes that roster when lights were added, renamed or moved between rooms.
 
     State is read from the lamp over LAN when it answers locally. Otherwise it comes from the Govee
     cloud, whose power/brightness for these lamps is the last value COMMANDED, not a reading from the
@@ -380,8 +478,11 @@ async def list_lights() -> str:
     for dev, ip in reachable.items():
         _lan_cache[dev] = (ip, now)
 
-    LIGHTS.clear()
-    LIGHTS.update(_load_lights())
+    if _reload():
+        try:
+            await ctx.session.send_tool_list_changed()
+        except Exception as e:  # noqa: BLE001 — the listing itself still answers
+            log.warning("could not tell the client the light roster changed: %s: %s", type(e).__name__, e)
     lines = []
     for name, info in LIGHTS.items():
         ip = reachable.get(info["device"])
@@ -391,7 +492,7 @@ async def list_lights() -> str:
                 power = "on" if status.get("onOff") == 1 else "off"
                 brightness = status.get("brightness", "?")
                 lines.append(
-                    f"{name} ({info['name']}): online=True, power={power}, "
+                    f"{name} ({_label(info)}): online=True, power={power}, "
                     f"brightness={brightness}% [LAN {ip}]"
                 )
                 continue
@@ -402,97 +503,105 @@ async def list_lights() -> str:
             power = "on" if state.get("powerSwitch") == 1 else "off"
             brightness = state.get("brightness", "?")
             lines.append(
-                f"{name} ({info['name']}): online={online}, power={power}, "
+                f"{name} ({_label(info)}): online={online}, power={power}, "
                 f"brightness={brightness}% [cloud: last commanded, not measured]"
             )
         except Exception as e:
             log.error("state of %s unavailable from the Govee cloud: %s: %s", name, type(e).__name__, e,
                       exc_info=True)
-            lines.append(f"{name} ({info['name']}): state unavailable ({e})")
+            lines.append(f"{name} ({_label(info)}): state unavailable ({e})")
     return "\n".join(lines)
 
 
 @mcp.tool()
-async def set_power(light: str, state: str) -> str:
-    """Turn a light on or off.
+async def set_light(light: str = "", room: str = "", power: str = "", brightness: int = 0,
+                    color: str = "", kelvin: int = 0) -> str:
+    """Change one light, or every light in a room, in ONE call: power, brightness and color or color
+    temperature together, each optional. Name a `light` or a `room`, not both. Settings left out are
+    not touched. Each setting is its own command to the lamp, seconds apiece through the cloud,
+    so send `power` only when it changes: 'on' when the light is or may be off, never for one already on.
 
     Args:
-        light: Light name (e.g. 'floor_lamp')
-        state: 'on' or 'off'
+        light: The light (its key; see the roster).
+        room: A room, which sets every light in it.
+        power: 'on' or 'off'. 'off' ignores the other settings.
+        brightness: 1-100.
+        color: A color name (red, blue, green, purple, orange, pink, cyan, white, warm white, yellow,
+               teal, lavender, coral, lime, gold, indigo, magenta), hex (#FF0000) or r,g,b (255,0,0).
+        kelvin: Color temperature, 2000-9000: 2000 candlelight, 2700 warm white, 4000 neutral,
+                6500 daylight. Give color or kelvin, not both.
     """
-    info = _light(light)
-    if info is None:
-        raise _unknown(light)
-    value = 1 if state.lower() in ("on", "1", "true") else 0
-    return await _send(
-        info,
-        {"msg": {"cmd": "turn", "data": {"value": value}}},
-        ("devices.capabilities.on_off", "powerSwitch", value),
-        f"Turned {info['name']} {state}",
-    )
+    if bool(light) == bool(room):
+        raise ValueError("Name exactly one of `light` or `room`.")
+    if color and kelvin:
+        raise ValueError("Give `color` or `kelvin`, not both: a light shows one or the other.")
+    if power and power.lower() not in ("on", "off"):
+        raise ValueError("`power` is 'on' or 'off'.")
+    if not (power or brightness or color or kelvin):
+        raise ValueError("Nothing to set: give power, brightness, color or kelvin.")
+    if room:
+        keys = _room(room)
+        if keys is None:
+            _reload()
+            keys = _room(room)
+        if keys is None:
+            raise UnknownLight(f"Unknown room '{room}'. Rooms: {sorted(_rooms())}")
+        targets = [LIGHTS[k] for k in keys]
+    else:
+        info = _light(light)
+        if info is None:
+            raise _unknown(light)
+        targets = [info]
 
+    # Govee takes one setting per command, on the LAN and on the cloud alike, so one call here is
+    # several commands to each lamp; the lights run side by side.
+    steps = []
+    off = power.lower() == "off"
+    if power:
+        v = 0 if off else 1
+        steps.append(({"msg": {"cmd": "turn", "data": {"value": v}}},
+                      ("devices.capabilities.on_off", "powerSwitch", v), f"power {power.lower()}"))
+    if not off:
+        if color:
+            ci = parse_color(color)
+            r, g, b = int_to_rgb(ci)
+            steps.append(({"msg": {"cmd": "colorwc", "data": {"color": {"r": r, "g": g, "b": b},
+                                                              "colorTemInKelvin": 0}}},
+                          ("devices.capabilities.color_setting", "colorRgb", ci), f"color {color}"))
+        if kelvin:
+            k = max(2000, min(9000, kelvin))
+            steps.append(({"msg": {"cmd": "colorwc", "data": {"color": {"r": 0, "g": 0, "b": 0},
+                                                              "colorTemInKelvin": k}}},
+                          ("devices.capabilities.color_setting", "colorTemperatureK", k), f"{k}K"))
+        if brightness:
+            bv = max(1, min(100, brightness))
+            steps.append(({"msg": {"cmd": "brightness", "data": {"value": bv}}},
+                          ("devices.capabilities.range", "brightness", bv), f"brightness {bv}%"))
 
-@mcp.tool()
-async def set_brightness(light: str, brightness: int) -> str:
-    """Set brightness of a light.
+    async def step(info: dict, lan_msg: dict, cloud_cap: tuple, label: str) -> tuple:
+        try:
+            result = await _send(info, lan_msg, cloud_cap, label)
+            return label, ("LAN" if "via LAN" in result else "cloud"), None
+        except Exception as e:  # noqa: BLE001 — say which setting failed, and keep the rest
+            log.error("set_light %s: %s failed: %s: %s", info["name"], label, type(e).__name__, e)
+            return label, None, e
 
-    Args:
-        light: Light name (e.g. 'floor_lamp')
-        brightness: 1–100
-    """
-    info = _light(light)
-    if info is None:
-        raise _unknown(light)
-    brightness = max(1, min(100, brightness))
-    return await _send(
-        info,
-        {"msg": {"cmd": "brightness", "data": {"value": brightness}}},
-        ("devices.capabilities.range", "brightness", brightness),
-        f"Set {info['name']} brightness to {brightness}%",
-    )
+    async def one(info: dict) -> str:
+        # Power goes first when turning on; the other settings are independent capabilities and go
+        # together, since a cloud command alone takes seconds.
+        first = [st for st in steps if st[2] == "power on"]
+        rest = [st for st in steps if st[2] != "power on"]
+        results = [await step(info, *st) for st in first]
+        results += await asyncio.gather(*(step(info, *st) for st in rest))
+        done = [lbl for lbl, via, err in results if err is None]
+        failed = [f"{lbl} FAILED ({err})" for lbl, via, err in results if err is not None]
+        vias = {via for _, via, err in results if err is None}
+        how = ("via LAN" if vias == {"LAN"} else
+               "via cloud: accepted by Govee, not confirmed by the lamp" if vias == {"cloud"} else
+               "via LAN and cloud; the cloud steps accepted by Govee, not confirmed by the lamp" if vias else "")
+        return f"{info['name']}: " + ", ".join(done + failed) + (f" ({how})" if how else "")
 
-
-@mcp.tool()
-async def set_color(light: str, color: str) -> str:
-    """Set the color of a light.
-
-    Args:
-        light: Light name (e.g. 'floor_lamp')
-        color: Color name (red, blue, green, purple, orange, pink, cyan, white, warm white,
-               yellow, teal, lavender, coral, lime, gold, indigo, magenta),
-               hex string (#FF0000), or r,g,b values (255,0,0)
-    """
-    info = _light(light)
-    if info is None:
-        raise _unknown(light)
-    color_int = parse_color(color)
-    r, g, b = int_to_rgb(color_int)
-    return await _send(
-        info,
-        {"msg": {"cmd": "colorwc", "data": {"color": {"r": r, "g": g, "b": b}, "colorTemInKelvin": 0}}},
-        ("devices.capabilities.color_setting", "colorRgb", color_int),
-        f"Set {info['name']} to {color}",
-    )
-
-
-@mcp.tool()
-async def set_color_temp(light: str, kelvin: int) -> str:
-    """Set color temperature of a light in Kelvin. 2000K = warm/candlelight, 4000K = neutral, 6500K = daylight, 9000K = cool blue-white.
-
-    Args:
-        light: Light name (e.g. 'floor_lamp')
-        kelvin: Color temperature in Kelvin (2000–9000)
-    """
-    info = _light(light)
-    if info is None:
-        raise _unknown(light)
-    kelvin = max(2000, min(9000, kelvin))
-    return await _send(
-        info,
-        {"msg": {"cmd": "colorwc", "data": {"color": {"r": 0, "g": 0, "b": 0}, "colorTemInKelvin": kelvin}}},
-        ("devices.capabilities.color_setting", "colorTemperatureK", kelvin),
-        f"Set {info['name']} color temperature to {kelvin}K",
-    )
+    return "\n".join(await asyncio.gather(*(one(t) for t in targets)))
 
 
 if __name__ == "__main__":

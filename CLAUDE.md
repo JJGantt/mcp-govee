@@ -11,6 +11,31 @@ running `sync_devices.py`, not by editing the env file — and hiding one is the
 know re-reads it once before refusing, so a newly synced lamp works without a restart. A lamp hidden
 after start stays controllable by name until the server restarts.
 
+The Mac's `~/.claude.json` passes the server no environment, so the Mac's `.env-govee` must hold
+`SUPABASE_KEY` (the voice worker passes its own). Without it the server silently serves the stale
+`GOVEE_LIGHT_*` lines.
+
+## The roster is in the tool schema, so nobody lists lights before acting
+
+`ReportingFastMCP.list_tools` writes every light (key, Govee name, room, and "no longer on the Govee
+account" for a `removed_at` row) into the `light` parameter's description and `enum`, and the rooms
+into `room`'s `enum`. The server advertises `tools.listChanged`, and `list_lights` sends
+`tools/list_changed` when the re-read inventory differs, so a running session picks up a new or moved
+light without restarting. A name still matches loosely after that (`_norm`: case, spaces, underscores
+and punctuation removed, against the key or the Govee name), for clients that do not enforce an enum;
+the match is exact after normalising, never a nearest guess.
+
+Rooms are the `room` column of `govee_devices`, set by hand: Govee's public API (`/user/devices`)
+returns no room, and the app's rooms are only behind the Govee account login, which nothing here has.
+`sync_devices.py` never writes `room` or `hidden`, and marks a light that leaves the account
+`removed_at` rather than deleting it.
+
+`set_light` is one call for any mix of power, brightness and color or kelvin, on a light or a room.
+Govee takes one setting per command (LAN and cloud), so it fans out: `power on` first, the other
+settings at once (a cloud command takes about 5s, so in sequence a room took 11s; together 5.6s), and
+every light in parallel. It never sends power unasked, because each extra command is another cloud
+round trip.
+
 ## Transport is LAN-first, and the LAN half only works from home
 
 Each command multicasts a scan (`239.255.255.250:4001`, replies on `:4002`) and, if the lamp answers,
@@ -69,8 +94,7 @@ else `mac` or `pi` by platform. Nothing may print to stdout: it is the MCP trans
   into an isError result without logging anything, so without the override they vanish. A refusal
   therefore raises rather than returning text, which also makes it isError.
 - An unknown light name raises `UnknownLight`, which `call_tool` logs at WARNING, a counted occurrence
-  rather than an incident: the refusal lists the real names and the caller retries with one (a model
-  sending `Ceiling1` for `ceiling1` does exactly that). FastMCP wraps the tool's exception in a
+  rather than an incident: the refusal lists the real names and the caller retries with one. FastMCP wraps the tool's exception in a
   `ToolError`, so the check looks at `__cause__` too.
 - A lamp whose cloud state cannot be read is still listed as "state unavailable", and logged at ERROR.
 - A failed `govee_devices` read (falling back to `GOVEE_LIGHT_*`) and an empty inventory are errors.

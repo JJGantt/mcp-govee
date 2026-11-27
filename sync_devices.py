@@ -3,7 +3,8 @@
 
 Pulls /user/devices, keeps real lights (type=light + a brightness capability — which drops phantom
 'powerSwitch-only' ghosts), slugifies names into stable keys (deduping same-named devices), and
-upserts. Devices no longer on the account are removed. The `hidden` flag is preserved across syncs.
+upserts. A device no longer on the account is marked `removed_at`, never deleted. `hidden` and `room`
+(set by hand: Govee's public API has no rooms) are preserved across syncs.
 
 Run once to seed, or with --loop on the always-on machine to refresh every ~30 min.
 """
@@ -58,15 +59,17 @@ def discover() -> list:
 def sync() -> None:
     lights = discover()
     now = datetime.now(timezone.utc).isoformat()
-    for L in lights:   # upsert; omit `hidden` so an existing flag is preserved, new rows default false
+    for L in lights:   # upsert; omit `hidden` and `room` so what was set by hand is preserved
         httpx.post(f"{SUPABASE_URL}/rest/v1/govee_devices?on_conflict=key",
                    headers=_sb({"Prefer": "resolution=merge-duplicates"}),
-                   json={**L, "updated_at": now}, timeout=20)
+                   json={**L, "removed_at": None, "updated_at": now}, timeout=20).raise_for_status()
     keys = {L["key"] for L in lights}
-    existing = httpx.get(f"{SUPABASE_URL}/rest/v1/govee_devices?select=key", headers=_sb(), timeout=20).json()
-    for row in existing:                # prune devices no longer on the account
-        if row["key"] not in keys:
-            httpx.delete(f"{SUPABASE_URL}/rest/v1/govee_devices?key=eq.{row['key']}", headers=_sb(), timeout=20)
+    existing = httpx.get(f"{SUPABASE_URL}/rest/v1/govee_devices?select=key,removed_at", headers=_sb(),
+                         timeout=20).json()
+    for row in existing:   # a light gone from the account is marked, never deleted: only a person drops one
+        if row["key"] not in keys and not row["removed_at"]:
+            httpx.patch(f"{SUPABASE_URL}/rest/v1/govee_devices?key=eq.{row['key']}", headers=_sb(),
+                        json={"removed_at": now}, timeout=20).raise_for_status()
     print(f"{now} synced {len(lights)} lights: {', '.join(L['key'] for L in lights)}", flush=True)
 
 

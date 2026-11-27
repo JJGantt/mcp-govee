@@ -29,11 +29,12 @@ See [CLAUDE.md](CLAUDE.md) before changing any of it.
 
 | Tool | Parameters | Purpose |
 |------|-----------|---------|
-| `set_power(light, state)` | light name, "on"/"off" | Turn light on/off |
-| `set_brightness(light, brightness)` | light name, 1-100 | Set brightness |
-| `set_color(light, color)` | light name, color spec | Set RGB color |
-| `set_color_temp(light, kelvin)` | light name, 2000-9000K | Set color temperature |
-| `list_lights()` | — | List all configured lights |
+| `set_light(light \| room, power?, brightness?, color? \| kelvin?)` | a light or a room, then any of: "on"/"off", 1-100, a color spec, 2000-9000K | Change a light, or every light in a room, in one call |
+| `list_lights()` | — | Each light's current state; also refreshes the roster |
+
+Every light's key, name and room is written into `set_light`'s `light` parameter (with an `enum`),
+and the rooms into `room`, so the caller acts without listing first. A name matches in any case and
+with spaces, underscores or punctuation dropped (`Ceiling 1` is `ceiling1`).
 
 ## Color Specifications
 
@@ -49,7 +50,8 @@ Colors can be specified as:
   Cloud fallback: Govee's `/router/api/v1/device/control`.
 - `sync_devices.py` — pulls `/user/devices` into Supabase `govee_devices`, keeping only real lights
   (a `light` type with a brightness capability, which drops `powerSwitch`-only ghosts) under
-  slugified stable keys. Devices off the account are removed; the `hidden` flag survives a sync.
+  slugified stable keys. A device off the account is marked `removed_at` and stays on the roster;
+  `hidden` and `room` survive a sync.
 
 ## Related
 
