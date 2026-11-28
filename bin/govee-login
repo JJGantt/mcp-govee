@@ -1,0 +1,117 @@
+#!/opt/homebrew/bin/python3.11
+"""Sign in to the Govee account once and keep what the fast IoT channel needs.
+
+Asks for the Govee account email and password (the password is read with getpass and never stored),
+logs in to Govee's app API, fetches the account's AWS IoT client certificate, and writes everything
+the IoT channel needs to ~/.config/govee/iot.json (mode 600): the login token, the account topic, the
+IoT endpoint, and the certificate and key as PEM. The app API's device list is saved next to it as
+devices.json, since that is where each lamp's IoT topic and room live.
+
+These are the endpoints the Govee Home app itself uses. They are not Govee's documented developer API.
+"""
+import base64
+import getpass
+import json
+import os
+import sys
+import time
+import uuid
+from pathlib import Path
+
+import httpx
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.serialization import pkcs12
+
+OUT = Path.home() / ".config" / "govee"
+APP = "https://app2.govee.com"
+CLIENT_ID = uuid.uuid5(uuid.NAMESPACE_DNS, "govee-mcp.jaredgantt").hex
+HEADERS = {
+    "appVersion": "6.5.02",
+    "clientId": CLIENT_ID,
+    "clientType": "1",
+    "iotVersion": "0",
+    "User-Agent": "GoveeHome/6.5.02 (com.ihoment.GoVeeSensor; build:2; iOS 17.5.0) Alamofire/5.6.4",
+}
+
+
+LOG = OUT / "login.log"
+
+
+def note(line: str) -> None:
+    """Print a line and keep it in login.log (never a secret), so whoever is waiting on the sign-in can
+    read how it went even after this window has closed."""
+    print(line)
+    OUT.mkdir(parents=True, exist_ok=True)
+    with open(LOG, "a") as f:
+        f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}\n")
+
+
+def login() -> dict | None:
+    email = input("Govee account email: ").strip()
+    password = getpass.getpass("Govee password: ")
+    h = {**HEADERS, "timestamp": str(int(time.time() * 1000))}
+    r = httpx.post(f"{APP}/account/rest/account/v1/login", headers=h, timeout=20,
+                   json={"email": email, "password": password, "client": CLIENT_ID})
+    body = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+    client = body.get("client") or {}
+    if r.status_code != 200 or not client.get("token"):
+        note(f"Sign-in failed: HTTP {r.status_code} {body.get('message') or body.get('status') or r.text[:200]}")
+        return None
+    return client
+
+
+def main() -> int:
+    note("started")
+    client = None
+    for _ in range(3):
+        client = login()
+        if client:
+            break
+    if not client:
+        note("gave up after 3 attempts")
+        return 1
+    auth = {**HEADERS, "Authorization": f"Bearer {client['token']}"}
+
+    k = httpx.get(f"{APP}/app/v1/account/iot/key", headers=auth, timeout=20).json()
+    data = k.get("data") or {}
+    if not data.get("p12"):
+        note(f"Signed in, but the IoT key request failed: {json.dumps(k)[:300]}")
+        return 1
+    key, cert, _ = pkcs12.load_key_and_certificates(base64.b64decode(data["p12"]),
+                                                     (data.get("p12Pass") or "").encode())
+
+    devices = httpx.post(f"{APP}/device/rest/devices/v1/list", headers=auth, timeout=20).json()
+
+    OUT.mkdir(parents=True, exist_ok=True)
+    os.chmod(OUT, 0o700)
+    iot = {
+        "client_id": CLIENT_ID,
+        "account_id": client.get("accountId"),
+        "account_topic": client.get("topic"),
+        "token": client["token"],
+        "refresh_token": client.get("refreshToken"),
+        "token_expire_cycle": client.get("tokenExpireCycle"),
+        "endpoint": data.get("endpoint"),
+        "cert_pem": cert.public_bytes(serialization.Encoding.PEM).decode(),
+        "key_pem": key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                     serialization.NoEncryption()).decode(),
+        "saved_at": int(time.time()),
+    }
+    for name, obj in (("iot.json", iot), ("devices.json", devices)):
+        p = OUT / name
+        p.write_text(json.dumps(obj, indent=1))
+        os.chmod(p, 0o600)
+    note(f"Signed in. Saved the IoT credentials and {len(devices.get('devices') or [])} devices to {OUT}.")
+    print("This window can be closed.")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (KeyboardInterrupt, EOFError):
+        note("stopped before signing in (interrupted or input closed)")
+        sys.exit(1)
+    except Exception as e:  # noqa: BLE001 — record it, the window may close with the output
+        note(f"crashed: {type(e).__name__}: {e}")
+        raise
