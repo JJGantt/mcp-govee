@@ -70,6 +70,12 @@ as a bare `Error executing tool set_color:` with nothing to say why. Every cloud
 command included, raises `GoveeError` naming what went wrong, so the caller sees a real error rather
 than a success-shaped string.
 
+The one rejection that is not an error is `Device is offline` (`DeviceOffline`): the lamp is unpowered,
+off its Wi-Fi, or a bulb that was taken out but is still on the account, and nothing here can fix
+that. `set_light` skips that light's remaining settings, says so in its answer, and logs one WARNING
+per light (`set_light <name>: the Govee cloud says the light is offline`), which ops_report sends as
+an occurrence counted against its watch.
+
 ## Fly runs copies, and they are not this checkout
 
 `voice-pipeline/fly-worker/deploy.sh` copies `govee_mcp.py` into the `jared-voice-worker` image — the

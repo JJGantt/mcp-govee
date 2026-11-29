@@ -325,6 +325,11 @@ class GoveeError(RuntimeError):
     pass
 
 
+class DeviceOffline(GoveeError):
+    """The Govee cloud says the lamp itself is not connected (unpowered at the wall, off its Wi-Fi,
+    or a bulb that was taken out). Nothing here can fix that, so it is an occurrence, not an error."""
+
+
 async def _cloud_post(path: str, payload: dict) -> dict:
     """POST to the Govee cloud, retrying once on a timeout or connection failure. Raises GoveeError
     with a message that names the failure, never a bare exception whose text is empty."""
@@ -383,6 +388,8 @@ async def _send(info: dict, lan_msg: dict, cloud_cap: tuple, success_label: str)
     if result.get("code") == 200:
         return (f"{success_label} (via cloud: accepted by Govee, not confirmed by the lamp — "
                 f"the cloud's state only echoes this command back).")
+    if "device is offline" in str(result.get("msg", "")).lower():
+        raise DeviceOffline(f"Govee cloud says the light is offline: {result.get('msg')}")
     raise GoveeError(f"Govee cloud rejected the command: {result}")
 
 
@@ -577,6 +584,8 @@ async def set_light(light: str = "", room: str = "", power: str = "", brightness
         try:
             result = await _send(info, lan_msg, cloud_cap, label)
             return label, ("LAN" if "via LAN" in result else "cloud"), None
+        except DeviceOffline as e:
+            return label, None, e  # reported once per light in one()
         except Exception as e:  # noqa: BLE001 — say which setting failed, and keep the rest
             log.error("set_light %s: %s failed: %s: %s", info["name"], label, type(e).__name__, e)
             return label, None, e
@@ -587,7 +596,15 @@ async def set_light(light: str = "", room: str = "", power: str = "", brightness
         first = [st for st in steps if st[2] == "power on"]
         rest = [st for st in steps if st[2] != "power on"]
         results = [await step(info, *st) for st in first]
-        results += await asyncio.gather(*(step(info, *st) for st in rest))
+        if any(isinstance(err, DeviceOffline) for _, _, err in results):
+            # The lamp is not connected, so the other settings would each wait seconds to be told so.
+            results += [(st[2], None, DeviceOffline("not sent: the light is offline")) for st in rest]
+        else:
+            results += await asyncio.gather(*(step(info, *st) for st in rest))
+        if any(isinstance(err, DeviceOffline) for _, _, err in results):
+            # One occurrence per light per call, with a fingerprint that does not carry the setting,
+            # so a lamp left offline is counted against its watch instead of opening incidents.
+            log.warning("set_light %s: the Govee cloud says the light is offline", info["name"])
         done = [lbl for lbl, via, err in results if err is None]
         failed = [f"{lbl} FAILED ({err})" for lbl, via, err in results if err is not None]
         vias = {via for _, via, err in results if err is None}
