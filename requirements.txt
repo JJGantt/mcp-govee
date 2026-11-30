@@ -3,3 +3,4 @@ python-dotenv
 # govee_mcp.py uses mcp.server.fastmcp, which mcp 2.x removed.
 mcp<2
 ops-report @ https://github.com/JJGantt/ops-report/archive/refs/tags/v1.2.0.tar.gz
+paho-mqtt>=2,<3

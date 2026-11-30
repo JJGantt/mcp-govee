@@ -71,6 +71,27 @@ def login() -> dict | None:
     return client
 
 
+def save_topics(devices: dict) -> None:
+    """Write each lamp's IoT topic to govee_devices.iot_topic, where govee_mcp reads it with the roster."""
+    from dotenv import dotenv_values
+    env = {**dotenv_values(Path(__file__).resolve().parent.parent / ".env-govee"), **os.environ}
+    url = (env.get("SUPABASE_URL") or "https://felyggqjjhltwokdfhop.supabase.co").rstrip("/")
+    key = env.get("SUPABASE_KEY")
+    if not key:
+        note("No SUPABASE_KEY: the lamps' IoT topics were not saved to govee_devices")
+        return
+    h = {"apikey": key, "Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    n = 0
+    for d in devices.get("devices") or []:
+        topic = json.loads((d.get("deviceExt") or {}).get("deviceSettings") or "{}").get("topic")
+        if topic:
+            r = httpx.patch(f"{url}/rest/v1/govee_devices", params={"device_id": f"eq.{d['device']}"},
+                            headers={**h, "Prefer": "return=representation"}, json={"iot_topic": topic}, timeout=20)
+            r.raise_for_status()
+            n += len(r.json())
+    note(f"Saved IoT topics for {n} lights to govee_devices")
+
+
 def main() -> int:
     note("started")
     client = None
@@ -112,6 +133,7 @@ def main() -> int:
         p = OUT / name
         p.write_text(json.dumps(obj, indent=1))
         os.chmod(p, 0o600)
+    save_topics(devices)
     note(f"Signed in. Saved the IoT credentials and {len(devices.get('devices') or [])} devices to {OUT}.")
     print("This window can be closed.")
     return 0

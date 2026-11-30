@@ -36,9 +36,25 @@ settings at once (a cloud command takes about 5s, so in sequence a room took 11s
 every light in parallel. It never sends power unasked, because each extra command is another cloud
 round trip.
 
-## Transport is LAN-first, and the LAN half only works from home
+## Transport is IoT first, then LAN, then the cloud
 
-Each command multicasts a scan (`239.255.255.250:4001`, replies on `:4002`) and, if the lamp answers,
+The IoT channel is the one the Govee app uses: AWS IoT MQTT with a client certificate from the account
+login (`bin/govee-login`; Govee emails a code the first time a client id signs in, and answers the
+login with status 454 until it is given). A command is confirmed only by the lamp's own reply on the
+account topic. A lamp stamps EVERY reply with the newest transaction id it was sent, so two commands in
+flight to one lamp both come back under the second's id: replies are matched by lamp and command
+(`turn` is answered with a `status`), never by transaction id. Any IoT failure (no answer in 3s, no
+credentials, no `paho-mqtt`) is logged as a warning and the command goes on by LAN or cloud, so a
+broken IoT channel shows up at the responder as a count, while the lights still work slowly.
+
+Where the credentials are: `GOVEE_IOT_JSON` (the JSON itself; the Fly worker's secret, passed through by
+the worker's `mcp_servers`), else `GOVEE_IOT_FILE`, else `~/.config/govee/iot.json` (the Mac, the Pi).
+Each lamp's topic is `govee_devices.iot_topic`, written by `bin/govee-login`; a lamp without one
+(the Bookshelf H617A has none) skips IoT.
+
+## The LAN half only works from home
+
+When IoT does not answer, each command multicasts a scan (`239.255.255.250:4001`, replies on `:4002`) and, if the lamp answers,
 sends straight to `<device_ip>:4003` — ~10ms, no rate limit, immune to a Govee cloud outage. The
 cloud REST API is the fallback for when the lamp doesn't answer.
 
@@ -51,7 +67,7 @@ Two consequences worth knowing before debugging "it's slow" or "it doesn't work"
 - LAN control is a per-lamp setting in the Govee app. A lamp with it off silently uses the cloud.
   The Floor Lamp (H6072) answers a LAN scan from the Pi and the Mac, though a single scan from the
   Pi sometimes misses it. The three H6008 bulbs (Closet, both Bedroom ceiling) answer from neither
-  machine, with LAN Control on in the app, so they always go through the cloud.
+  machine, with LAN Control on in the app, so without IoT they go through the cloud.
 
 ## Cloud state is an echo, not a reading
 
@@ -84,6 +100,10 @@ voice worker that claims requests first, so it is the copy that answers most lig
 here does not reach Fly until the app is redeployed with that script.
 
 ## Secrets
+
+The IoT credentials (`iot.json`: login token, certificate and private key) are the Govee account's;
+see § Transport for where each machine keeps them, and re-run `bin/govee-login` then copy them on if the
+account password changes.
 
 `GOVEE_API_KEY` lives in the gitignored `.env-govee` (template: `.env.example`). Without it the LAN
 path still works and the cloud fallback does not — so an expired key looks like "some lights work".

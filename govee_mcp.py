@@ -82,13 +82,14 @@ def _load_lights() -> dict:
     if SUPABASE_KEY:
         try:
             r = httpx.get(f"{SUPABASE_URL}/rest/v1/govee_devices",
-                          params={"select": "key,device_id,sku,display_name,room,removed_at",
+                          params={"select": "key,device_id,sku,display_name,room,removed_at,iot_topic",
                                   "hidden": "eq.false", "order": "key"},
                           headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"}, timeout=10)
             r.raise_for_status()
             for row in r.json():
                 lights[row["key"]] = {"sku": row["sku"], "device": row["device_id"], "name": row["display_name"],
-                                      "room": row.get("room"), "removed": bool(row.get("removed_at"))}
+                                      "room": row.get("room"), "removed": bool(row.get("removed_at")),
+                                      "topic": row.get("iot_topic")}
         except Exception as e:  # noqa: BLE001 — fall through to env config
             log.error("govee_devices read failed, using GOVEE_LIGHT_* env: %s: %s", type(e).__name__, e)
     if not lights:
@@ -98,7 +99,7 @@ def _load_lights() -> dict:
                     sku, device, display = val.split(",", 2)
                     lights[key[len("GOVEE_LIGHT_"):].lower()] = {
                         "sku": sku.strip(), "device": device.strip(), "name": display.strip(),
-                        "room": None, "removed": False}
+                        "room": None, "removed": False, "topic": None}
                 except ValueError:
                     log.error("%s is not <sku>,<device_id>,<display_name>", key)
     if not lights:
@@ -372,14 +373,150 @@ async def _cloud_state(sku: str, device: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Unified send: LAN-first, cloud fallback
+# IoT transport: the Govee app's own channel (AWS IoT MQTT), about 0.4s with the lamp's acknowledgement
+# ---------------------------------------------------------------------------
+# Credentials come from bin/govee-login (the account login, which only Jared can do): GOVEE_IOT_JSON
+# holds the JSON itself (the Fly worker's secret), else ~/.config/govee/iot.json. Each lamp's topic is
+# govee_devices.iot_topic. One connection per server process, opened on first use; a command counts
+# as sent only when the lamp answers it on the account topic.
+
+IOT_ACK_TIMEOUT = 3.0
+
+
+class _Iot:
+    def __init__(self):
+        self.client = None
+        self.creds = None
+        self.pending: dict[str, tuple] = {}  # transaction -> (loop, future, device, cmd)
+        self.connected = None  # threading.Event, set by on_connect
+        self.lock = asyncio.Lock()
+
+    def _load(self) -> dict | None:
+        raw = os.environ.get("GOVEE_IOT_JSON")
+        if not raw:
+            f = Path(os.environ.get("GOVEE_IOT_FILE", Path.home() / ".config" / "govee" / "iot.json"))
+            raw = f.read_text() if f.exists() else None
+        return json.loads(raw) if raw else None
+
+    def _connect_blocking(self) -> bool:
+        import ssl
+        import tempfile
+        import threading
+        import paho.mqtt.client as mqtt
+        creds = self._load()
+        if not creds:
+            return False
+        d = tempfile.mkdtemp(prefix="govee-iot-")
+        cert, key = os.path.join(d, "c.pem"), os.path.join(d, "k.pem")
+        for path, body in ((cert, creds["cert_pem"]), (key, creds["key_pem"])):
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(body)
+        ev = threading.Event()
+        c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
+                        client_id=f"AP/{creds['account_id']}/{uuid.uuid4().hex[:16]}")
+        c.tls_set(certfile=cert, keyfile=key, tls_version=ssl.PROTOCOL_TLS_CLIENT)
+
+        def on_connect(cl, _u, _f, rc, _p=None):
+            if rc == 0:
+                cl.subscribe(creds["account_topic"], 0)
+                ev.set()
+            else:
+                log.error("govee IoT connect refused: %s", rc)
+
+        def on_disconnect(_cl, _u, _f, rc, _p=None):
+            ev.clear()
+            if rc != 0:
+                log.warning("govee IoT connection dropped (%s); paho reconnects", rc)
+
+        def on_message(_cl, _u, m):
+            # A lamp stamps every reply with the NEWEST transaction it was sent, so two commands in
+            # flight to one lamp both come back under the second's id. A reply is matched by lamp and
+            # command instead; `turn` is answered with a `status`.
+            try:
+                reply = json.loads(m.payload)
+            except ValueError:
+                return
+            dev, cmd = reply.get("device"), reply.get("cmd")
+            for tr, (loop, fut, want_dev, want_cmd) in list(self.pending.items()):
+                if want_dev == dev and (want_cmd == cmd or (want_cmd == "turn" and cmd == "status")):
+                    self.pending.pop(tr, None)
+                    loop.call_soon_threadsafe(lambda f=fut: f.done() or f.set_result(reply))
+
+        c.on_connect, c.on_disconnect, c.on_message = on_connect, on_disconnect, on_message
+        c.reconnect_delay_set(1, 30)
+        c.connect(creds["endpoint"], 8883, 60)
+        c.loop_start()
+        if not ev.wait(10):
+            c.loop_stop()
+            raise GoveeError("Govee IoT did not connect within 10s")
+        self.client, self.creds, self.connected = c, creds, ev
+        return True
+
+    async def ready(self) -> bool:
+        if self.client is not None:
+            return True
+        async with self.lock:
+            if self.client is None:
+                try:
+                    if not await asyncio.to_thread(self._connect_blocking):
+                        return False
+                except ModuleNotFoundError as e:
+                    log.error("govee IoT unavailable, %s; install paho-mqtt in this interpreter", e)
+                    return False
+        return True
+
+    async def send(self, device: str, topic: str, cmd: str, data: dict) -> dict:
+        """Publish one command and wait for the lamp's answer. Raises GoveeError on no answer."""
+        tr = f"v_{time.time_ns()}"
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        self.pending[tr] = (loop, fut, device, cmd)
+        msg = {"msg": {"cmd": cmd, "data": data, "cmdVersion": 0, "transaction": tr, "type": 1,
+                       "accountTopic": self.creds["account_topic"]}}
+        try:
+            self.client.publish(topic, json.dumps(msg), qos=0)
+            reply = await asyncio.wait_for(fut, IOT_ACK_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise GoveeError(f"no answer from the lamp over IoT within {IOT_ACK_TIMEOUT:.0f}s") from None
+        finally:
+            self.pending.pop(tr, None)
+        if (reply.get("state") or {}).get("result") == 0:
+            raise GoveeError(f"the lamp refused {cmd} over IoT")
+        return reply
+
+
+IOT = _Iot()
+
+
+def _iot_msg(lan_msg: dict) -> tuple[str, dict]:
+    """The LAN message's command in the IoT channel's shape: the same commands, `val` for `value`."""
+    cmd, data = lan_msg["msg"]["cmd"], dict(lan_msg["msg"]["data"])
+    if "value" in data:
+        data["val"] = data.pop("value")
+    return cmd, data
+
+
+
+# ---------------------------------------------------------------------------
+# Unified send: IoT first, then LAN, then cloud
 # ---------------------------------------------------------------------------
 
 async def _send(info: dict, lan_msg: dict, cloud_cap: tuple, success_label: str) -> str:
-    """Try LAN first; fall back to the cloud capability if the lamp isn't on the LAN.
+    """IoT first (confirmed by the lamp); then LAN; then the cloud capability.
 
     cloud_cap is (cap_type, instance, value).
     """
+    if info.get("topic") and await IOT.ready():
+        try:
+            await IOT.send(info["device"], info["topic"], *_iot_msg(lan_msg))
+            return f"{success_label} (via IoT, confirmed by the lamp)."
+        except GoveeError as e:
+            # The fallback still delivers it, slower; a warning counts it at the responder.
+            log.warning("govee IoT %s %s failed, falling back: %s", info["name"], success_label, e)
+    elif info.get("topic"):
+        log.warning("govee IoT not available on this machine (no credentials); %s goes the slow way",
+                    info["name"])
     ip = await asyncio.to_thread(_resolve_lan_ip_blocking, info["device"]) if LAN_ENABLED else None
     if ip:
         await asyncio.to_thread(_lan_send_blocking, ip, lan_msg)
@@ -520,7 +657,8 @@ async def set_light(light: str = "", room: str = "", power: str = "", brightness
                     color: str = "", kelvin: int = 0) -> str:
     """Change one light, or every light in a room, in ONE call: power, brightness and color or color
     temperature together, each optional. Name a `light` or a `room`, not both. Settings left out are
-    not touched. Each setting is its own command to the lamp, seconds apiece through the cloud,
+    not touched. Each setting is its own command to the lamp (under half a second over IoT, seconds
+    when it falls back to the cloud),
     so send `power` only when it changes: 'on' when the light is or may be off, never for one already on.
 
     Args:
@@ -583,7 +721,7 @@ async def set_light(light: str = "", room: str = "", power: str = "", brightness
     async def step(info: dict, lan_msg: dict, cloud_cap: tuple, label: str) -> tuple:
         try:
             result = await _send(info, lan_msg, cloud_cap, label)
-            return label, ("LAN" if "via LAN" in result else "cloud"), None
+            return label, ("IoT" if "via IoT" in result else "LAN" if "via LAN" in result else "cloud"), None
         except DeviceOffline as e:
             return label, None, e  # reported once per light in one()
         except Exception as e:  # noqa: BLE001 — say which setting failed, and keep the rest
@@ -608,9 +746,11 @@ async def set_light(light: str = "", room: str = "", power: str = "", brightness
         done = [lbl for lbl, via, err in results if err is None]
         failed = [f"{lbl} FAILED ({err})" for lbl, via, err in results if err is not None]
         vias = {via for _, via, err in results if err is None}
-        how = ("via LAN" if vias == {"LAN"} else
+        how = ("via IoT, confirmed by the lamp" if vias == {"IoT"} else
+               "via LAN" if vias == {"LAN"} else
                "via cloud: accepted by Govee, not confirmed by the lamp" if vias == {"cloud"} else
-               "via LAN and cloud; the cloud steps accepted by Govee, not confirmed by the lamp" if vias else "")
+               f"via {' and '.join(sorted(vias))}; any cloud step accepted by Govee, not confirmed by the lamp"
+               if vias else "")
         return f"{info['name']}: " + ", ".join(done + failed) + (f" ({how})" if how else "")
 
     return "\n".join(await asyncio.gather(*(one(t) for t in targets)))
