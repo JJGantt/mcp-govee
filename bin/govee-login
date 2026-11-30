@@ -26,11 +26,11 @@ OUT = Path.home() / ".config" / "govee"
 APP = "https://app2.govee.com"
 CLIENT_ID = uuid.uuid5(uuid.NAMESPACE_DNS, "govee-mcp.jaredgantt").hex
 HEADERS = {
-    "appVersion": "6.5.02",
+    "appVersion": "7.4.10",
     "clientId": CLIENT_ID,
     "clientType": "1",
     "iotVersion": "0",
-    "User-Agent": "GoveeHome/6.5.02 (com.ihoment.GoVeeSensor; build:2; iOS 17.5.0) Alamofire/5.6.4",
+    "User-Agent": "GoveeHome/7.4.10 (com.ihoment.GoVeeSensor; build:2; iOS 18.4.0) Alamofire/5.10.2",
 }
 
 
@@ -46,13 +46,24 @@ def note(line: str) -> None:
         f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}\n")
 
 
+def _post(path: str, payload: dict) -> tuple[httpx.Response, dict]:
+    h = {**HEADERS, "timestamp": str(int(time.time() * 1000))}
+    r = httpx.post(f"{APP}{path}", headers=h, json=payload, timeout=20)
+    body = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+    return r, body
+
+
 def login() -> dict | None:
     email = input("Govee account email: ").strip()
     password = getpass.getpass("Govee password: ")
-    h = {**HEADERS, "timestamp": str(int(time.time() * 1000))}
-    r = httpx.post(f"{APP}/account/rest/account/v1/login", headers=h, timeout=20,
-                   json={"email": email, "password": password, "client": CLIENT_ID})
-    body = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+    payload = {"email": email, "password": password, "client": CLIENT_ID, "clientType": "1"}
+    r, body = _post("/account/rest/account/v1/login", payload)
+    if body.get("status") == 454:
+        # Govee wants a code from the account's email before it trusts a new client.
+        _post("/account/rest/account/v1/verification", {"type": 8, "email": email})
+        note("Govee emailed a verification code")
+        payload["code"] = input("Verification code from Govee's email: ").strip()
+        r, body = _post("/account/rest/account/v1/login", payload)
     client = body.get("client") or {}
     if r.status_code != 200 or not client.get("token"):
         note(f"Sign-in failed: HTTP {r.status_code} {body.get('message') or body.get('status') or r.text[:200]}")
