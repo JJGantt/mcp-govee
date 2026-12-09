@@ -73,18 +73,18 @@ CLOUD_ATTEMPTS = 2
 
 # Lights come from Supabase govee_devices (auto-discovered + synced from the Govee cloud API). Falls
 # back to manual GOVEE_LIGHT_<NAME>=<sku>,<device_id>,<display_name> env vars if Supabase is unset/down.
-SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://felyggqjjhltwokdfhop.supabase.co").rstrip("/")
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
+import sbauth  # noqa: E402 — reads the env loaded above
+SUPABASE_URL = sbauth.URL
 
 
 def _load_lights() -> dict:
     lights = {}
-    if SUPABASE_KEY:
+    if sbauth.configured():
         try:
             r = httpx.get(f"{SUPABASE_URL}/rest/v1/govee_devices",
                           params={"select": "key,device_id,sku,display_name,room,removed_at,iot_topic",
                                   "hidden": "eq.false", "order": "key"},
-                          headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"}, timeout=10)
+                          headers=sbauth.headers(), timeout=10)
             r.raise_for_status()
             for row in r.json():
                 lights[row["key"]] = {"sku": row["sku"], "device": row["device_id"], "name": row["display_name"],

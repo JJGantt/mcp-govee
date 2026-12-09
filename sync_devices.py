@@ -17,8 +17,8 @@ from datetime import datetime, timezone
 import httpx
 
 GOVEE_API_KEY = os.environ.get("GOVEE_API_KEY", "")
-SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://felyggqjjhltwokdfhop.supabase.co").rstrip("/")
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
+import sbauth  # noqa: E402
+SUPABASE_URL = sbauth.URL
 INTERVAL_S = int(os.environ.get("GOVEE_SYNC_INTERVAL_S", "1800"))
 
 
@@ -28,10 +28,7 @@ def _slug(name: str) -> str:
 
 
 def _sb(extra=None):
-    h = {"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}", "Content-Type": "application/json"}
-    if extra:
-        h.update(extra)
-    return h
+    return sbauth.headers({"Content-Type": "application/json", **(extra or {})})
 
 
 def discover() -> list:
@@ -74,8 +71,8 @@ def sync() -> None:
 
 
 if __name__ == "__main__":
-    if not (GOVEE_API_KEY and SUPABASE_KEY):
-        print("FATAL: need GOVEE_API_KEY + SUPABASE_KEY", file=sys.stderr)
+    if not (GOVEE_API_KEY and sbauth.configured()):
+        print("FATAL: need GOVEE_API_KEY + a Supabase login (sbauth.py)", file=sys.stderr)
         sys.exit(2)
     if "--loop" in sys.argv:
         while True:

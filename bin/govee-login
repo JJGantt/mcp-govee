@@ -75,12 +75,14 @@ def save_topics(devices: dict) -> None:
     """Write each lamp's IoT topic to govee_devices.iot_topic, where govee_mcp reads it with the roster."""
     from dotenv import dotenv_values
     env = {**dotenv_values(Path(__file__).resolve().parent.parent / ".env-govee"), **os.environ}
-    url = (env.get("SUPABASE_URL") or "https://felyggqjjhltwokdfhop.supabase.co").rstrip("/")
-    key = env.get("SUPABASE_KEY")
-    if not key:
-        note("No SUPABASE_KEY: the lamps' IoT topics were not saved to govee_devices")
+    os.environ.update({k: v for k, v in env.items() if v is not None})
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    import sbauth
+    url = sbauth.URL
+    if not sbauth.configured():
+        note("No Supabase login in .env-govee: the lamps' IoT topics were not saved to govee_devices")
         return
-    h = {"apikey": key, "Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    h = sbauth.headers({"Content-Type": "application/json"})
     n = 0
     for d in devices.get("devices") or []:
         topic = json.loads((d.get("deviceExt") or {}).get("deviceSettings") or "{}").get("topic")

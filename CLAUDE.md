@@ -3,7 +3,7 @@
 ## The light list comes from Supabase, not from `.env-govee`
 
 `_load_lights()` reads `govee_devices` (rows where `hidden` is false) and only falls back to
-`GOVEE_LIGHT_*` env vars when `SUPABASE_KEY` is unset or the read fails. So a new lamp appears by
+`GOVEE_LIGHT_*` env vars when no Supabase login is configured (`sbauth.py`) or the read fails. So a new lamp appears by
 running `sync_devices.py`, not by editing the env file — and hiding one is the `hidden` column, which
 `sync_devices.py` deliberately preserves across syncs.
 
@@ -11,9 +11,12 @@ running `sync_devices.py`, not by editing the env file — and hiding one is the
 know re-reads it once before refusing, so a newly synced lamp works without a restart. A lamp hidden
 after start stays controllable by name until the server restarts.
 
-The Mac's `~/.claude.json` passes the server no environment, so the Mac's `.env-govee` must hold
-`SUPABASE_KEY` (the voice worker passes its own). Without it the server silently serves the stale
-`GOVEE_LIGHT_*` lines.
+The Mac's `~/.claude.json` passes the server no environment, so the Mac's `.env-govee` (and the Pi's)
+must hold the `govee` service login: `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SVC_EMAIL`,
+`SUPABASE_SVC_PASSWORD` (data-layer README § Service logins; that user reaches only `govee_devices`, read
+and update). `sbauth.py` uses the login when it is set and otherwise a `SUPABASE_KEY` from the
+environment, which is how the copy of `sync_devices.py` inside jared-voice runs. Without either the
+server silently serves the stale `GOVEE_LIGHT_*` lines.
 
 ## The roster is in the tool schema, so nobody lists lights before acting
 
