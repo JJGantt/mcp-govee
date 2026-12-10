@@ -11,7 +11,7 @@ running `sync_devices.py`, not by editing the env file — and hiding one is the
 know re-reads it once before refusing, so a newly synced lamp works without a restart. A lamp hidden
 after start stays controllable by name until the server restarts.
 
-The Mac's `~/.claude.json` passes the server no environment, so the Mac's `.env-govee` (and the Pi's)
+The shared server (README § Shared server) gets no environment from its caller, so the Mac's `.env-govee` (and the Pi's)
 must hold the `govee` service login: `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SVC_EMAIL`,
 `SUPABASE_SVC_PASSWORD` (data-layer README § Service logins; that user reaches only `govee_devices`, read
 and update). `sbauth.py` uses the login when it is set and otherwise a `SUPABASE_KEY` from the
@@ -129,6 +129,6 @@ else `mac` or `pi` by platform. Nothing may print to stdout: it is the MCP trans
 - A cloud retry is a WARNING, which the reporter sends as an occurrence.
 
 The package is installed into the interpreter that runs the server: `/opt/homebrew/bin/python3.11` on
-the Mac (`~/.claude.json` and the voice worker's `GOVEE_PY`), the image's `python3` on Fly (the voice
+the Mac (the `com.jaredgantt.govee-mcp` job and the voice worker's `GOVEE_PY`), the image's `python3` on Fly (the voice
 worker's own requirements carry it). An interpreter without it still serves the lights and says
 `not reporting` once on stderr.

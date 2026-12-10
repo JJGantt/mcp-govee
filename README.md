@@ -23,12 +23,32 @@ The device inventory lives in Supabase `govee_devices`, synced from the Govee ac
    Pi as its own `~/.config/govee/iot.json`.
 4. Seed the inventory: `python sync_devices.py` (or `--loop` on an always-on machine to refresh every
    ~30 min — the `jared-voice` Fly app does this).
-5. Register the MCP server in Claude Code settings.
+5. Run the shared server and register it (§ Shared server).
 
 Every failure, a failed tool call included, is reported to the ops responder as `<machine>/govee-mcp`
 (CLAUDE.md § Every failure is reported).
 
 See [CLAUDE.md](CLAUDE.md) before changing any of it.
+
+## Shared server
+
+Sessions do not start their own copy. `serve_http.py` serves the same tools over streamable HTTP on
+`127.0.0.1:27192`, one long-running process per machine that every session shares, behind the bearer
+token `GOVEE_MCP_TOKEN` in `.env-govee` (generate one with
+`python3 -c 'import secrets;print(secrets.token_urlsafe(32))'`). It reports as `<machine>/govee-mcp`
+and beats every 60s while its own `/healthz` answers.
+
+- Mac: launchd `com.jaredgantt.govee-mcp` from `launchd/` (copy it to `~/Library/LaunchAgents`, then
+  `launchctl bootstrap gui/$(id -u)` it), log `~/Library/Logs/govee-mcp.log`.
+- Registration, user scope:
+  `claude mcp add-json -s user govee-lights '{"type":"http","url":"http://127.0.0.1:27192/mcp","headers":{"Authorization":"Bearer <GOVEE_MCP_TOKEN>"}}'`.
+- A change to the code reaches sessions when the job restarts
+  (`launchctl kickstart -k gui/$(id -u)/com.jaredgantt.govee-mcp`). Open sessions are not broken by it:
+  Claude Code answers the restarted server's 404 by initializing again and retrying the call.
+- The voice worker still starts its own stdio copy (`govee_mcp.py`), as before.
+
+Tests: `/opt/homebrew/bin/python3.11 tests/test_serve_http.py` (the token gate, `/healthz`, the Host
+check, the `listChanged` capability).
 
 ## MCP Tools
 
