@@ -48,7 +48,8 @@ and beats every 60s while its own `/healthz` answers.
 - The voice worker still starts its own stdio copy (`govee_mcp.py`), as before.
 
 Tests: `/opt/homebrew/bin/python3.11 tests/test_serve_http.py` (the token gate, `/healthz`, the Host
-check, the `listChanged` capability).
+check, the `listChanged` capability), `tests/test_lights.py` (which channel a command takes, what counts as
+confirmed, names and rooms) and `tests/test_sync.py` (the inventory sync).
 
 ## MCP Tools
 
@@ -76,7 +77,7 @@ Colors can be specified as:
   Cloud fallback: Govee's `/router/api/v1/device/control`.
 - `sync_devices.py` — pulls `/user/devices` into Supabase `govee_devices`, keeping only real lights
   (a `light` type with a brightness capability, which drops `powerSwitch`-only ghosts) under
-  slugified stable keys. A device off the account is marked `removed_at` and stays on the roster;
+  stable keys: a slug of the name when first seen, kept by device id from then on. A device off the account is marked `removed_at` and stays on the roster;
   `hidden` and `room` survive a sync.
 
 ## Timers saved on the bulbs

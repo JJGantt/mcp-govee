@@ -47,8 +47,10 @@ login with status 454 until it is given). A command is confirmed only by the lam
 account topic. A lamp stamps EVERY reply with the newest transaction id it was sent, so two commands in
 flight to one lamp both come back under the second's id: replies are matched by lamp and command
 (`turn` is answered with a `status`), never by transaction id. Any IoT failure (no answer in 3s, no
-credentials, no `paho-mqtt`) is logged as a warning and the command goes on by LAN or cloud, so a
-broken IoT channel shows up at the responder as a count, while the lights still work slowly.
+credentials, a dropped connection) is logged as a warning and the command goes on by LAN or cloud, so a
+broken IoT channel shows up at the responder as a count, while the lights still work slowly. A connect
+that fails (expired credentials, no network, no `paho-mqtt`) is an error, and is not tried again for
+`IOT_RETRY_S`, so each command does not wait 10s for it.
 
 Where the credentials are: `GOVEE_IOT_JSON` (the JSON itself; the Fly worker's secret, passed through by
 the worker's `mcp_servers`), else `GOVEE_IOT_FILE`, else `~/.config/govee/iot.json` (the Mac, the Pi).
@@ -58,8 +60,10 @@ Each lamp's topic is `govee_devices.iot_topic`, written by `bin/govee-login`; a 
 ## The LAN half only works from home
 
 When IoT does not answer, each command multicasts a scan (`239.255.255.250:4001`, replies on `:4002`) and, if the lamp answers,
-sends straight to `<device_ip>:4003` — ~10ms, no rate limit, immune to a Govee cloud outage. The
-cloud REST API is the fallback for when the lamp doesn't answer.
+sends straight to `<device_ip>:4003` — no rate limit, immune to a Govee cloud outage. UDP carries no
+acknowledgement, so the lamp is read back (`devStatus`) and the command counts only once its state shows
+it; otherwise the same setting goes by the cloud. All LAN answers arrive on one port, so reads take turns
+(`_lan_recv`). The cloud REST API is the fallback for when the lamp doesn't answer.
 
 Two consequences worth knowing before debugging "it's slow" or "it doesn't work":
 
@@ -100,7 +104,8 @@ an occurrence counted against its watch.
 `voice-pipeline/fly-worker/deploy.sh` copies `govee_mcp.py` into the `jared-voice-worker` image — the
 voice worker that claims requests first, so it is the copy that answers most light commands.
 `voice-pipeline/server/assemble.sh` copies `sync_devices.py` into the `jared-voice` image. A change
-here does not reach Fly until the app is redeployed with that script.
+here does not reach Fly until the app is redeployed with that script. The sync loop there reports and beats
+as `fly/govee-sync`: one failed pass is an occurrence, the second in a row an error.
 
 ## Secrets
 

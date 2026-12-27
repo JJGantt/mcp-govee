@@ -19,6 +19,8 @@ import os
 import re
 import socket
 import sys
+import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -214,6 +216,9 @@ def parse_color(color_str: str) -> int:
 # ---------------------------------------------------------------------------
 
 _lan_cache: dict = {}  # device_id -> (ip, timestamp)
+# Every LAN answer comes to one port, and with two sockets open on it either may get the other's: one
+# reader at a time, or two lights set together would each miss their reply.
+_lan_recv = threading.Lock()
 
 
 def _open_recv_socket() -> socket.socket:
@@ -231,6 +236,11 @@ def _lan_scan_blocking(timeout: float = LAN_SCAN_TIMEOUT, want: str | None = Non
     """Multicast scan for LAN-enabled Govee devices. Returns {device_id: ip}. Early-exits the instant
     `want` (a specific device_id) answers, so resolving one known light is ~one round-trip (~0.2s)
     instead of waiting out the whole timeout window every command."""
+    with _lan_recv:
+        return _lan_scan_locked(timeout, want)
+
+
+def _lan_scan_locked(timeout: float, want: str | None) -> dict:
     found = {}
     recv = None
     send = None
@@ -291,6 +301,39 @@ def _lan_send_blocking(ip: str, msg: dict) -> None:
 
 def _lan_status_blocking(ip: str, timeout: float = 1.0) -> dict | None:
     """Query a lamp's live state over LAN. Returns the devStatus data dict or None."""
+    with _lan_recv:
+        return _lan_status_locked(ip, timeout)
+
+
+def _lan_obeyed(status: dict | None, lan_msg: dict) -> bool:
+    """Whether a devStatus reading shows what `lan_msg` asked for."""
+    cmd, want = lan_msg["msg"]["cmd"], lan_msg["msg"]["data"]
+    if not status:
+        return False
+    if cmd == "turn":
+        return status.get("onOff") == want["value"]
+    if cmd == "brightness":
+        return status.get("brightness") == want["value"]
+    if want["colorTemInKelvin"]:
+        return status.get("colorTemInKelvin") == want["colorTemInKelvin"]
+    return status.get("color") == want["color"]
+
+
+LAN_CONFIRM_TRIES = 3
+
+
+def _lan_command_blocking(ip: str, lan_msg: dict) -> bool:
+    """Send one command and read the lamp back. False when its state does not come to show it: UDP
+    carries no acknowledgement, so a sent packet proves nothing."""
+    _lan_send_blocking(ip, lan_msg)
+    for _ in range(LAN_CONFIRM_TRIES):
+        time.sleep(0.15)
+        if _lan_obeyed(_lan_status_blocking(ip, 0.5), lan_msg):
+            return True
+    return False
+
+
+def _lan_status_locked(ip: str, timeout: float) -> dict | None:
     recv = None
     send = None
     try:
@@ -301,9 +344,11 @@ def _lan_status_blocking(ip: str, timeout: float = 1.0) -> dict | None:
         deadline = time.time() + timeout
         while time.time() < deadline:
             try:
-                data, _ = recv.recvfrom(2048)
+                data, addr = recv.recvfrom(2048)
             except socket.timeout:
                 return None
+            if addr[0] != ip:   # another lamp's answer
+                continue
             try:
                 m = json.loads(data.decode()).get("msg", {})
             except (ValueError, UnicodeDecodeError):
@@ -381,6 +426,7 @@ async def _cloud_state(sku: str, device: str) -> dict:
 # as sent only when the lamp answers it on the account topic.
 
 IOT_ACK_TIMEOUT = 3.0
+IOT_RETRY_S = 60.0   # after a failed connect, commands go straight to the fallbacks this long
 
 
 class _Iot:
@@ -389,6 +435,7 @@ class _Iot:
         self.creds = None
         self.pending: dict[str, tuple] = {}  # transaction -> (loop, future, device, cmd)
         self.connected = None  # threading.Event, set by on_connect
+        self.failed = None     # (monotonic time, why) of the last failed connect
         self.lock = asyncio.Lock()
 
     def _load(self) -> dict | None:
@@ -400,22 +447,21 @@ class _Iot:
 
     def _connect_blocking(self) -> bool:
         import ssl
-        import tempfile
-        import threading
         import paho.mqtt.client as mqtt
         creds = self._load()
         if not creds:
             return False
-        d = tempfile.mkdtemp(prefix="govee-iot-")
-        cert, key = os.path.join(d, "c.pem"), os.path.join(d, "k.pem")
-        for path, body in ((cert, creds["cert_pem"]), (key, creds["key_pem"])):
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
-            with os.fdopen(fd, "w") as fh:
-                fh.write(body)
         ev = threading.Event()
         c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
                         client_id=f"AP/{creds['account_id']}/{uuid.uuid4().hex[:16]}")
-        c.tls_set(certfile=cert, keyfile=key, tls_version=ssl.PROTOCOL_TLS_CLIENT)
+        # tls_set reads both files at once, so the private key is on disk only for this block.
+        with tempfile.TemporaryDirectory(prefix="govee-iot-") as d:
+            cert, key = os.path.join(d, "c.pem"), os.path.join(d, "k.pem")
+            for path, body in ((cert, creds["cert_pem"]), (key, creds["key_pem"])):
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+                with os.fdopen(fd, "w") as fh:
+                    fh.write(body)
+            c.tls_set(certfile=cert, keyfile=key, tls_version=ssl.PROTOCOL_TLS_CLIENT)
 
         def on_connect(cl, _u, _f, rc, _p=None):
             if rc == 0:
@@ -448,23 +494,28 @@ class _Iot:
         c.connect(creds["endpoint"], 8883, 60)
         c.loop_start()
         if not ev.wait(10):
+            c.disconnect()
             c.loop_stop()
             raise GoveeError("Govee IoT did not connect within 10s")
         self.client, self.creds, self.connected = c, creds, ev
         return True
 
-    async def ready(self) -> bool:
-        if self.client is not None:
-            return True
+    async def unavailable(self) -> str | None:
+        """None when a command can go out over IoT, else why not. Never raises: whatever is wrong here
+        (expired credentials, no network, no paho), the light is still reachable another way."""
         async with self.lock:
             if self.client is None:
+                if self.failed and time.monotonic() - self.failed[0] < IOT_RETRY_S:
+                    return self.failed[1]
                 try:
                     if not await asyncio.to_thread(self._connect_blocking):
-                        return False
-                except ModuleNotFoundError as e:
-                    log.error("govee IoT unavailable, %s; install paho-mqtt in this interpreter", e)
-                    return False
-        return True
+                        return "no credentials on this machine"
+                except Exception as e:  # noqa: BLE001 — reported here, and the command goes on
+                    self.failed = (time.monotonic(), f"connect failed ({type(e).__name__}: {e})")
+                    log.error("govee IoT %s", self.failed[1])
+                    return self.failed[1]
+                self.failed = None
+        return None if self.connected.is_set() else "the connection is down, reconnecting"
 
     async def send(self, device: str, topic: str, cmd: str, data: dict) -> dict:
         """Publish one command and wait for the lamp's answer. Raises GoveeError on no answer."""
@@ -507,7 +558,8 @@ async def _send(info: dict, lan_msg: dict, cloud_cap: tuple, success_label: str)
 
     cloud_cap is (cap_type, instance, value).
     """
-    if info.get("topic") and await IOT.ready():
+    no_iot = await IOT.unavailable() if info.get("topic") else None
+    if info.get("topic") and no_iot is None:
         try:
             await IOT.send(info["device"], info["topic"], *_iot_msg(lan_msg))
             return f"{success_label} (via IoT, confirmed by the lamp)."
@@ -515,12 +567,13 @@ async def _send(info: dict, lan_msg: dict, cloud_cap: tuple, success_label: str)
             # The fallback still delivers it, slower; a warning counts it at the responder.
             log.warning("govee IoT %s %s failed, falling back: %s", info["name"], success_label, e)
     elif info.get("topic"):
-        log.warning("govee IoT not available on this machine (no credentials); %s goes the slow way",
-                    info["name"])
+        log.warning("govee IoT not available, %s; %s goes the slow way", no_iot, info["name"])
     ip = await asyncio.to_thread(_resolve_lan_ip_blocking, info["device"]) if LAN_ENABLED else None
     if ip:
-        await asyncio.to_thread(_lan_send_blocking, ip, lan_msg)
-        return f"{success_label} (via LAN)."
+        if await asyncio.to_thread(_lan_command_blocking, ip, lan_msg):
+            return f"{success_label} (via LAN, confirmed by the lamp)."
+        # Every setting is absolute, so sending it again by the cloud changes nothing if it did land.
+        log.warning("govee LAN %s %s not confirmed by the lamp, sending it by the cloud", info["name"], success_label)
     result = await _cloud_control(info["sku"], info["device"], *cloud_cap)
     if result.get("code") == 200:
         return (f"{success_label} (via cloud: accepted by Govee, not confirmed by the lamp — "
@@ -747,7 +800,7 @@ async def set_light(light: str = "", room: str = "", power: str = "", brightness
         failed = [f"{lbl} FAILED ({err})" for lbl, via, err in results if err is not None]
         vias = {via for _, via, err in results if err is None}
         how = ("via IoT, confirmed by the lamp" if vias == {"IoT"} else
-               "via LAN" if vias == {"LAN"} else
+               "via LAN, confirmed by the lamp" if vias == {"LAN"} else
                "via cloud: accepted by Govee, not confirmed by the lamp" if vias == {"cloud"} else
                f"via {' and '.join(sorted(vias))}; any cloud step accepted by Govee, not confirmed by the lamp"
                if vias else "")
