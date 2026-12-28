@@ -11,6 +11,9 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ.setdefault("GOVEE_API_KEY", "x")
+import ops_report  # noqa: E402
+
+ops_report._off = True  # a test's failures are not the service's: nothing here goes to the live responder
 with mock.patch.dict(os.environ, {"GOVEE_LIGHT_LAMP": "H1,dev1,Floor Lamp"}):
     import govee_mcp as g  # noqa: E402
 
