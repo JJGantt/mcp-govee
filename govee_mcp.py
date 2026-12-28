@@ -36,12 +36,49 @@ def _ops_machine() -> str:
 
 # Failures go to the ops responder (health/responder): installed before anything else can fail. It
 # writes only to stderr, since stdout is this server's MCP transport. An interpreter without the package
-# (a host whose install has not been updated) still serves the lights, and says so on stderr.
+# (a host whose install has not been updated) still serves the lights, and says so on stderr and, once a
+# start, to the responder itself.
+def _say_not_reporting(machine: str) -> threading.Thread | None:
+    """One error to the first responder that takes it, with the standard library alone."""
+    import urllib.request
+
+    conf = {}
+    try:
+        for line in (Path.home() / ".config" / "ops" / "env").read_text().splitlines():
+            key, eq, value = line.strip().partition("=")
+            if eq and not key.startswith("#"):
+                conf[key] = value
+    except OSError:
+        pass
+    urls = os.environ.get("OPS_URLS") or conf.get("OPS_URLS", "")
+    token = os.environ.get("OPS_TOKEN") or conf.get("OPS_TOKEN", "")
+    if not urls or not token or (machine == "fly" and not os.environ.get("FLY_APP_NAME")):
+        return None
+    body = json.dumps([{"machine": machine, "service": "govee-mcp",
+                        "message": "ops_report is not installed in this interpreter: govee-mcp reports no failures",
+                        "context": {"python": sys.executable}}]).encode()
+
+    def send() -> None:
+        for url in filter(None, (u.strip() for u in urls.split(","))):
+            try:
+                req = urllib.request.Request(f"{url}/error", data=body, headers={
+                    "Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=8):
+                    return
+            except Exception as e:  # noqa: BLE001
+                sys.stderr.write(f"[ops] {url} did not take it: {e}\n")
+
+    t = threading.Thread(target=send, name="ops-not-reporting")
+    t.start()
+    return t
+
+
 try:
     import ops_report
     ops_report.install(machine=_ops_machine(), service="govee-mcp")
 except ImportError:
     sys.stderr.write("[ops] ops_report is not installed in this interpreter: govee-mcp is not reporting\n")
+    _say_not_reporting(_ops_machine())
 
 import httpx
 from dotenv import load_dotenv

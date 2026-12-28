@@ -121,7 +121,8 @@ path still works and the cloud fallback does not — so an expired key looks lik
 `govee_mcp.py` installs the `ops-report` package (`JJGantt/ops-report`, the tag in `requirements.txt`)
 as `<machine>/govee-mcp` before anything else, so logging at ERROR and anything uncaught reach the
 ops responder (health/responder). The machine is `OPS_MACHINE`, else `fly` when `FLY_APP_NAME` is set,
-else `mac` or `pi` by platform. Nothing may print to stdout: it is the MCP transport.
+else `mac` or `pi` by platform. An interpreter without the package still serves the lights and posts that
+one fact to the responder itself, once a start (`_say_not_reporting`). Nothing may print to stdout: it is the MCP transport.
 
 - Every failed tool call is logged at ERROR by `ReportingFastMCP.call_tool`, a caller's mistake
   included (unknown light or room, bad colour, arguments that fail validation, an unknown tool). A
